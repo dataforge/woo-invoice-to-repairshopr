@@ -10,6 +10,307 @@ if (!defined('ABSPATH')) {
 }
 
 class WIR_Invoice_Handler {
+
+    /**
+     * Default largest difference (dollars) the rounding line may cover.
+     */
+    const DEFAULT_ROUNDING_MAX = 1.00;
+
+    /**
+     * Mismatch notes already added in this request.
+     *
+     * @var array
+     */
+    private static $noted = array();
+
+    /**
+     * Dollar amount to integer cents.
+     *
+     * @param mixed $amount
+     * @return int
+     */
+    private static function to_cents($amount) {
+        return (int) round(floatval($amount) * 100);
+    }
+
+    /**
+     * @param int $cents
+     * @return string
+     */
+    private static function money($cents) {
+        return number_format($cents / 100, 2, '.', '');
+    }
+
+    /**
+     * Largest difference, in cents, the rounding line may cover.
+     *
+     * @return int
+     */
+    public static function get_rounding_max_cents() {
+        $max = trim((string) get_option('woo_inv_to_rs_rounding_correction_max', ''));
+        return self::to_cents($max === '' ? self::DEFAULT_ROUNDING_MAX : $max);
+    }
+
+    /**
+     * @param int $invoice_id
+     * @return array|WP_Error RS invoice
+     */
+    private static function fetch_invoice($invoice_id) {
+        $res = WIR_API_Client::get('invoices/' . $invoice_id);
+        if (is_wp_error($res)) {
+            return $res;
+        }
+        if (!isset($res['invoice']) || !is_array($res['invoice'])) {
+            return new WP_Error('wir_invoice_unreadable', 'unexpected response');
+        }
+        return $res['invoice'];
+    }
+
+    /**
+     * Make the RepairShopr invoice total equal the WooCommerce order total, to the cent.
+     *
+     * 1. Restore product line quantities RS changed (it saves serialized products at qty 0).
+     * 2. Cover any difference left, up to the rounding limit, with the rounding correction
+     *    line (adjusting it if the invoice already has one).
+     *
+     * Never changes an invoice that already has payments on it.
+     *
+     * @param WC_Order $order
+     * @param int $invoice_id RepairShopr invoice ID
+     * @return array { match: bool, rs_total: string, wc_total: string, changes: string[], error: string, reason: string }
+     */
+    public static function reconcile_invoice_total($order, $invoice_id) {
+        $wc_cents = self::to_cents($order->get_total());
+        $result = array(
+            'match' => false,
+            'rs_total' => '?',
+            'wc_total' => self::money($wc_cents),
+            'changes' => array(),
+            'error' => '',
+            'reason' => '',
+        );
+
+        $invoice = self::fetch_invoice($invoice_id);
+        if (is_wp_error($invoice)) {
+            $result['error'] = 'Could not read the RepairShopr invoice (' . $invoice->get_error_message() . ').';
+            return $result;
+        }
+        $rs_cents = self::to_cents(isset($invoice['total']) ? $invoice['total'] : 0);
+        $result['rs_total'] = self::money($rs_cents);
+        error_log('woo_inv_to_rs: Reconcile invoice ' . $invoice_id . ' - WC Total: ' . $result['wc_total'] . ', RS Total: ' . $result['rs_total']);
+
+        if ($rs_cents === $wc_cents) {
+            $result['match'] = true;
+            return $result;
+        }
+
+        if (!empty($invoice['payments'])) {
+            $result['reason'] = 'The invoice already has payments, so the plugin did not change it.';
+            return $result;
+        }
+
+        $lines = isset($invoice['line_items']) && is_array($invoice['line_items']) ? $invoice['line_items'] : array();
+
+        // 1. Quantities. The plugin sends the product SKU as the RS product_id.
+        $expected = array();
+        foreach ($order->get_items() as $item) {
+            $product = $item->get_product();
+            $sku = $product ? trim((string) $product->get_sku()) : '';
+            if ($sku === '') {
+                continue;
+            }
+            $expected[$sku] = (isset($expected[$sku]) ? $expected[$sku] : 0) + (int) $item->get_quantity();
+        }
+        $lines_by_product = array();
+        foreach ($lines as $line) {
+            if (isset($line['product_id']) && $line['product_id'] !== null && $line['product_id'] !== '') {
+                $lines_by_product[(string) $line['product_id']][] = $line;
+            }
+        }
+
+        $quantities_changed = false;
+        foreach ($expected as $sku => $qty) {
+            // Only fix the unambiguous case: exactly one RS line for this product.
+            if (empty($lines_by_product[$sku]) || count($lines_by_product[$sku]) !== 1) {
+                continue;
+            }
+            $line = $lines_by_product[$sku][0];
+            $rs_qty = isset($line['quantity']) ? floatval($line['quantity']) : 0.0;
+            if (abs($rs_qty - $qty) < 0.001 || !isset($line['id'])) {
+                continue;
+            }
+            $name = isset($line['item']) ? $line['item'] : (isset($line['name']) ? $line['name'] : '');
+            $body = array(
+                'id' => $line['id'],
+                'item' => $name,
+                'name' => isset($line['name']) ? $line['name'] : $name,
+                'quantity' => $qty,
+                'price' => isset($line['price']) ? floatval($line['price']) : 0.0,
+                'taxable' => !empty($line['taxable']),
+            );
+            error_log('woo_inv_to_rs: Fixing quantity on invoice ' . $invoice_id . ' line ' . $line['id'] . ' from ' . $rs_qty . ' to ' . $qty . ': ' . json_encode($body));
+            if (WIR_API_Client::update_line_item($invoice_id, $line['id'], $body)) {
+                $result['changes'][] = sprintf('set "%s" quantity from %s to %d', $name, rtrim(rtrim(number_format($rs_qty, 2, '.', ''), '0'), '.'), $qty);
+                $quantities_changed = true;
+            } else {
+                error_log('woo_inv_to_rs: Quantity fix failed for invoice ' . $invoice_id . ' line ' . $line['id']);
+            }
+        }
+
+        if ($quantities_changed) {
+            $invoice = self::fetch_invoice($invoice_id);
+            if (is_wp_error($invoice)) {
+                $result['error'] = 'Could not re-read the RepairShopr invoice (' . $invoice->get_error_message() . ').';
+                return $result;
+            }
+            $rs_cents = self::to_cents(isset($invoice['total']) ? $invoice['total'] : 0);
+            $result['rs_total'] = self::money($rs_cents);
+            $lines = isset($invoice['line_items']) && is_array($invoice['line_items']) ? $invoice['line_items'] : array();
+            if ($rs_cents === $wc_cents) {
+                $result['match'] = true;
+                return $result;
+            }
+        }
+
+        // 2. Rounding line for what is left.
+        $rounding_product_id = trim((string) get_option('woo_inv_to_rs_rounding_correction_product_id', ''));
+        $max_cents = self::get_rounding_max_cents();
+        $diff = $wc_cents - $rs_cents;
+
+        if ($rounding_product_id === '') {
+            $result['reason'] = 'No Rounding Correction Product ID is set, so the plugin could not add a rounding line.';
+            return $result;
+        }
+        if (abs($diff) > $max_cents) {
+            $result['reason'] = sprintf('The $%s difference is over the $%s rounding limit, so the plugin did not cover it with a rounding line.', self::money(abs($diff)), self::money($max_cents));
+            return $result;
+        }
+
+        $rounding_name = trim((string) get_option('woo_inv_to_rs_rounding_correction_name', ''));
+        if ($rounding_name === '') {
+            $rounding_name = 'Rounding Correction';
+        }
+
+        // RS may tax the rounding line if its product is taxable; a second pass absorbs that.
+        for ($pass = 0; $pass < 2 && $diff !== 0; $pass++) {
+            $existing = null;
+            foreach ($lines as $line) {
+                if (isset($line['product_id']) && (string) $line['product_id'] === $rounding_product_id && isset($line['id'])) {
+                    $existing = $line;
+                    break;
+                }
+            }
+
+            if ($existing) {
+                $line_id = $existing['id'];
+                $qty = isset($existing['quantity']) && floatval($existing['quantity']) > 0 ? floatval($existing['quantity']) : 1.0;
+                $new_price_cents = self::to_cents(isset($existing['price']) ? $existing['price'] : 0) + (int) round($diff / $qty);
+            } else {
+                $added = WIR_API_Client::add_line_item($invoice_id, array(
+                    'id' => 0,
+                    'line_discount_percent' => 0,
+                    'discount_dollars' => '0',
+                    'product_id' => $rounding_product_id,
+                    'price' => $diff / 100,
+                    'cost' => 0,
+                    'quantity' => 1,
+                    'taxable' => false,
+                ));
+                if (!$added || !isset($added['id'])) {
+                    $result['error'] = 'Could not add the rounding line to the RepairShopr invoice.';
+                    return $result;
+                }
+                $line_id = $added['id'];
+                $qty = 1.0;
+                $new_price_cents = $diff;
+            }
+
+            // Set the price with a PUT, as for the fee line: RS uses the product price on add.
+            $updated = WIR_API_Client::update_line_item($invoice_id, $line_id, array(
+                'id' => $line_id,
+                'line_discount_percent' => 0,
+                'discount_dollars' => '0',
+                'item' => $rounding_name,
+                'name' => $rounding_name,
+                'price' => $new_price_cents / 100,
+                'quantity' => $qty,
+                'cost' => 0,
+                'taxable' => false,
+            ));
+            if (!$updated) {
+                $result['error'] = 'Could not set the rounding line price on the RepairShopr invoice.';
+                return $result;
+            }
+            $result['changes'][] = sprintf('%s a %s line of $%s', $existing ? 'set' : 'added', $rounding_name, self::money($new_price_cents));
+            error_log('woo_inv_to_rs: Rounding line ' . $line_id . ' on invoice ' . $invoice_id . ' set to ' . self::money($new_price_cents));
+
+            $invoice = self::fetch_invoice($invoice_id);
+            if (is_wp_error($invoice)) {
+                $result['error'] = 'Could not re-read the RepairShopr invoice (' . $invoice->get_error_message() . ').';
+                return $result;
+            }
+            $rs_cents = self::to_cents(isset($invoice['total']) ? $invoice['total'] : 0);
+            $result['rs_total'] = self::money($rs_cents);
+            $lines = isset($invoice['line_items']) && is_array($invoice['line_items']) ? $invoice['line_items'] : array();
+            $diff = $wc_cents - $rs_cents;
+        }
+
+        $result['match'] = ($diff === 0);
+        if (!$result['match']) {
+            $result['reason'] = 'The total still did not match after adding the rounding line. Check that the rounding product is not taxable in RepairShopr.';
+        }
+        return $result;
+    }
+
+    /**
+     * Record what reconcile_invoice_total did as an order note, and alert when the
+     * invoice still does not match.
+     *
+     * @param WC_Order $order
+     * @param string $invoice_number
+     * @param array $reconcile Result of reconcile_invoice_total()
+     * @param bool $notify Email an alert on mismatch
+     * @return string Problem message, or '' when the totals match
+     */
+    public static function report_reconcile($order, $invoice_number, $reconcile, $notify) {
+        if (!empty($reconcile['changes'])) {
+            $order->add_order_note(sprintf(
+                'RepairShopr invoice %s adjusted to match the order total ($%s): %s.',
+                $invoice_number,
+                $reconcile['wc_total'],
+                implode('; ', $reconcile['changes'])
+            ));
+        }
+
+        if ($reconcile['match']) {
+            return '';
+        }
+
+        if ($reconcile['error'] !== '') {
+            $msg = sprintf('Could not confirm that RepairShopr invoice %s matches the order total of $%s. %s', $invoice_number, $reconcile['wc_total'], $reconcile['error']);
+        } else {
+            $msg = sprintf(
+                'RepairShopr invoice %s total is $%s but the WooCommerce order total is $%s. %s',
+                $invoice_number,
+                $reconcile['rs_total'],
+                $reconcile['wc_total'],
+                $reconcile['reason']
+            );
+        }
+        $msg = trim($msg) . ' The payment is held until the totals match: fix the invoice in RepairShopr, then click Send Payment.';
+
+        error_log('woo_inv_to_rs: ' . $msg);
+        // Invoice and payment sync run back to back; note the same problem once.
+        $note_key = $order->get_id() . '|' . $msg;
+        if (!isset(self::$noted[$note_key])) {
+            self::$noted[$note_key] = true;
+            $order->add_order_note($msg);
+        }
+        if ($notify) {
+            WIR_Notifier::alert($order, $msg);
+        }
+        return $msg;
+    }
     
     /**
      * Check if an invoice already exists in RepairShopr by invoice number
@@ -393,90 +694,12 @@ class WIR_Invoice_Handler {
             }
         }
 
-        // Post-creation rounding correction check
-        error_log('woo_inv_to_rs: Starting post-creation rounding correction check for Invoice ID: ' . $invoice_id);
-        
-        // Get rounding correction settings
-        $rounding_correction_product_id = trim(get_option('woo_inv_to_rs_rounding_correction_product_id', ''));
-        
-        // Only proceed with rounding correction if Product ID is configured
-        if ($rounding_correction_product_id !== '') {
-            // Fetch the created invoice to check totals
-            $verification_invoice = WIR_API_Client::get_invoice_by_number(get_option('woo_inv_to_rs_invoice_prefix', '') . $order->get_order_number());
-            
-            if ($verification_invoice) {
-                $rs_total = floatval($verification_invoice['total']);
-                
-                error_log('woo_inv_to_rs: Rounding Check - WC Total: ' . $wc_total . ', RS Total: ' . $rs_total);
-                
-                // Calculate the difference
-                $total_difference = $wc_total - $rs_total;
-                
-                // Check if difference is within acceptable range for rounding correction
-                if (abs($total_difference) > 0.001 && abs($total_difference) <= 0.10) {
-                    error_log('woo_inv_to_rs: Rounding difference detected: ' . $total_difference . '. Adding rounding correction line item.');
-                    
-                    // Round the difference to exactly 2 decimal places to avoid precision issues
-                    $rounded_difference = round($total_difference, 2);
-                    
-                    // Add rounding correction line item
-                    $rounding_correction_body = array(
-                        'id' => 0,
-                        'line_discount_percent' => 0,
-                        'discount_dollars' => '0',
-                        'product_id' => $rounding_correction_product_id,
-                        'price' => $rounded_difference, // Send as float like other line items
-                        'cost' => 0,
-                        'quantity' => 1,
-                        'taxable' => false // Rounding corrections should not be taxable
-                    );
-                    
-                    error_log('woo_inv_to_rs: Adding rounding correction line item: ' . json_encode($rounding_correction_body));
-                    
-                    $rounding_line_item = WIR_API_Client::add_line_item($invoice_id, $rounding_correction_body);
-                    
-                    if ($rounding_line_item && isset($rounding_line_item['id'])) {
-                        $rounding_line_item_id = $rounding_line_item['id'];
-                        
-                        // Update the rounding correction price with PUT request (same approach as EPF)
-                        $update_rounding_item = array(
-                            'id' => $rounding_line_item_id,
-                            'line_discount_percent' => 0,
-                            'discount_dollars' => '0',
-                            'item' => 'Rounding Correction',
-                            'name' => 'Rounding Correction',
-                            'price' => $rounded_difference,
-                            'cost' => 0,
-                            'taxable' => false
-                        );
-                        
-                        error_log('woo_inv_to_rs: Rounding correction detected - updating price to: ' . $rounded_difference);
-                        error_log('RepairShopr API Request (Update Rounding Line Item): ' . json_encode($update_rounding_item));
-                        
-                        $updated_rounding_item = WIR_API_Client::update_line_item($invoice_id, $rounding_line_item_id, $update_rounding_item);
-                        
-                        if ($updated_rounding_item) {
-                            error_log('woo_inv_to_rs: Rounding correction line item successfully updated with price: ' . $rounded_difference);
-                            error_log('RepairShopr Rounding Line Item Updated: ' . json_encode($updated_rounding_item));
-                        } else {
-                            error_log('woo_inv_to_rs: Rounding correction line item update failed.');
-                        }
-                        
-                        error_log('woo_inv_to_rs: Rounding correction successfully applied. Amount: ' . $total_difference);
-                    } else {
-                        error_log('woo_inv_to_rs: Rounding correction detected but could not get line_item ID from response');
-                    }
-                } elseif (abs($total_difference) > 0.10) {
-                    error_log('woo_inv_to_rs: Total difference (' . $total_difference . ') exceeds maximum rounding correction limit of $0.10. No correction applied.');
-                } else {
-                    error_log('woo_inv_to_rs: Totals match within acceptable precision. No rounding correction needed.');
-                }
-            } else {
-                error_log('woo_inv_to_rs: Could not verify invoice totals for rounding correction.');
-            }
-        } else {
-            error_log('woo_inv_to_rs: Rounding correction not configured. Skipping rounding correction check.');
-        }
+        // Make the RS invoice total match the order exactly. RS recalculates totals
+        // itself (serialized products saved at qty 0, its own tax), and a payment for
+        // the order total is not applied to an invoice with a different total.
+        $invoice_number = get_option('woo_inv_to_rs_invoice_prefix', '') . $order->get_order_number();
+        $reconcile = self::reconcile_invoice_total($order, $invoice_id);
+        self::report_reconcile($order, $invoice_number, $reconcile, true);
 
         error_log('RepairShopr Invoice created successfully with all line items. Invoice ID: ' . $invoice_id);
         return true;

@@ -190,18 +190,91 @@ class WIR_Payment_Handler {
     }
 
     /**
+     * Seconds after which a payment lock is treated as abandoned (e.g. a request that died).
+     */
+    const PAYMENT_LOCK_TTL = 300;
+
+    /**
+     * Take the per-order payment lock. INSERT IGNORE is atomic, so of two requests
+     * racing for the same order only one gets it.
+     *
+     * @param int $order_id
+     * @return bool
+     */
+    private static function acquire_payment_lock($order_id) {
+        global $wpdb;
+        $name = 'woo_inv_to_rs_payment_lock_' . (int) $order_id;
+        $insert = "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')";
+
+        if ($wpdb->query($wpdb->prepare($insert, $name, (string) time())) === 1) {
+            return true;
+        }
+
+        $since = (int) $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name));
+        if ($since > 0 && time() - $since > self::PAYMENT_LOCK_TTL) {
+            error_log('woo_inv_to_rs: Clearing stale payment lock for order ' . $order_id);
+            $wpdb->delete($wpdb->options, array('option_name' => $name, 'option_value' => (string) $since));
+            return $wpdb->query($wpdb->prepare($insert, $name, (string) time())) === 1;
+        }
+        return false;
+    }
+
+    /**
+     * @param int $order_id
+     */
+    private static function release_payment_lock($order_id) {
+        global $wpdb;
+        $wpdb->delete($wpdb->options, array('option_name' => 'woo_inv_to_rs_payment_lock_' . (int) $order_id));
+    }
+
+    /**
      * Send payment to RepairShopr for a given order
      * 
      * @param int $order_id The WooCommerce order ID
+     * @param string $context 'auto' (payment hook: problems are emailed) or 'manual' (button: the user sees the message)
      * @return array Result array with success/error status and message
      */
-    public static function send_payment_to_repairshopr($order_id) {
-        error_log('woo_inv_to_rs: Starting payment sync for order ' . $order_id);
-
+    public static function send_payment_to_repairshopr($order_id, $context = 'manual') {
+        $order_id = (int) $order_id;
         if ($order_id <= 0) {
             error_log('woo_inv_to_rs: Invalid order ID (Send Payment)');
             return array('success' => false, 'message' => 'Invalid order ID');
         }
+
+        if (!self::acquire_payment_lock($order_id)) {
+            error_log('woo_inv_to_rs: Payment for order ' . $order_id . ' is already being sent; skipping this request.');
+            return array('success' => false, 'message' => 'A payment for this order is already being sent to RepairShopr. Wait a minute, then click RS Verify Payment before trying again.');
+        }
+
+        try {
+            return self::do_send_payment($order_id, $context === 'auto');
+        } finally {
+            self::release_payment_lock($order_id);
+        }
+    }
+
+    /**
+     * Note a payment problem on the order and, for automatic runs, email an alert.
+     *
+     * @param WC_Order $order
+     * @param string $msg
+     * @param bool $auto
+     */
+    private static function flag_problem($order, $msg, $auto) {
+        error_log('woo_inv_to_rs: ' . $msg);
+        $order->add_order_note($msg);
+        if ($auto) {
+            WIR_Notifier::alert($order, $msg);
+        }
+    }
+
+    /**
+     * @param int $order_id
+     * @param bool $auto Called from the payment hook
+     * @return array
+     */
+    private static function do_send_payment($order_id, $auto) {
+        error_log('woo_inv_to_rs: Starting payment sync for order ' . $order_id . ($auto ? ' (automatic)' : ' (manual)'));
 
         $order = wc_get_order($order_id);
         if (!$order) {
@@ -236,35 +309,25 @@ class WIR_Payment_Handler {
         
         if (!$invoice || !isset($invoice['id'])) {
             error_log('woo_inv_to_rs: Could not find RepairShopr invoice for order ' . $order_id . ' (number: ' . $invoice_number . ')');
+            if ($auto) {
+                self::flag_problem($order, sprintf('RepairShopr invoice %s was not found, so the payment was not sent. Click Send Invoice, then Send Payment.', $invoice_number), true);
+            }
             return array('success' => false, 'message' => 'Could not find RepairShopr invoice for this order.');
         }
         
         $invoice_id = $invoice['id'];
         error_log('woo_inv_to_rs: Found invoice_id: ' . $invoice_id . ' for order_id: ' . $order_id);
 
-        // The RS invoice total must match the order. If RS calculated it differently
-        // (e.g. a line saved at qty 0, or its own tax), RS accepts the payment but does
-        // not apply it, and the invoice keeps showing as unpaid.
-        $wc_total_cents = intval(round(floatval($order->get_total()) * 100));
-        $rs_total_cents = isset($invoice['total']) ? intval(round(floatval($invoice['total']) * 100)) : null;
-        if ($rs_total_cents === null || $rs_total_cents !== $wc_total_cents) {
-            $msg = sprintf(
-                'RepairShopr invoice %s total is $%s but the WooCommerce order total is $%s. Payment was not sent. Fix the invoice in RepairShopr so the totals match, then click Send Payment.',
-                $invoice_number,
-                $rs_total_cents === null ? '?' : number_format($rs_total_cents / 100, 2, '.', ''),
-                number_format($wc_total_cents / 100, 2, '.', '')
-            );
-            error_log('woo_inv_to_rs: ' . $msg);
-            $order->add_order_note($msg);
-            return array('success' => false, 'message' => $msg);
-        }
-
         // Check for a payment already recorded for this order, applied or not
         $existing = self::find_existing_payment($order, $invoice_id);
 
         if ($existing['error'] !== '') {
             $msg = $existing['error'] . ' Payment was not sent, to avoid a duplicate.';
-            error_log('woo_inv_to_rs: ' . $msg);
+            if ($auto) {
+                self::flag_problem($order, $msg, true);
+            } else {
+                error_log('woo_inv_to_rs: ' . $msg);
+            }
             return array('success' => false, 'message' => $msg);
         }
 
@@ -281,9 +344,17 @@ class WIR_Payment_Handler {
                 isset($existing['payment']['ref_num']) && $existing['payment']['ref_num'] !== '' ? $existing['payment']['ref_num'] : 'none',
                 $invoice_number
             );
-            error_log('woo_inv_to_rs: ' . $msg);
-            $order->add_order_note($msg);
+            self::flag_problem($order, $msg, $auto);
             return array('success' => false, 'message' => $msg);
+        }
+
+        // The RS invoice total must match the order to the cent. RS recalculates totals
+        // itself (a serialized line saved at qty 0, its own tax); a payment for a
+        // different amount is recorded but not applied, and the invoice stays unpaid.
+        $reconcile = WIR_Invoice_Handler::reconcile_invoice_total($order, $invoice_id);
+        $problem = WIR_Invoice_Handler::report_reconcile($order, $invoice_number, $reconcile, $auto);
+        if ($problem !== '') {
+            return array('success' => false, 'message' => $problem);
         }
 
         // Prepare payment data - use exact WooCommerce total with precision handling
@@ -380,6 +451,9 @@ class WIR_Payment_Handler {
 
         if (!$payment) {
             error_log('woo_inv_to_rs: Error sending payment to RepairShopr');
+            if ($auto) {
+                self::flag_problem($order, sprintf('Sending the payment to RepairShopr invoice %s failed. Click RS Verify Payment, then Send Payment if it is still unpaid.', $invoice_number), true);
+            }
             return array('success' => false, 'message' => 'Error sending payment to RepairShopr');
         }
 
@@ -415,8 +489,7 @@ class WIR_Payment_Handler {
                     $payment_amount,
                     $invoice_number
                 );
-                error_log('woo_inv_to_rs: ' . $msg);
-                $order->add_order_note($msg);
+                self::flag_problem($order, $msg, $auto);
                 return array('success' => false, 'message' => $msg);
             }
 
@@ -445,7 +518,7 @@ class WIR_Payment_Handler {
         error_log("woo_inv_to_rs: Auto-sync payment is enabled. Starting payment sync for order $order_id.");
         
         // Call the payment function
-        $result = self::send_payment_to_repairshopr($order_id);
+        $result = self::send_payment_to_repairshopr($order_id, 'auto');
         
         if ($result['success']) {
             error_log("woo_inv_to_rs: Auto payment sync successful for order $order_id: " . $result['message']);

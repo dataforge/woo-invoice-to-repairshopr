@@ -181,6 +181,25 @@ class WIR_Admin_Settings {
         // Rounding Correction settings - only Product ID is needed now
         $rounding_correction_product_id_submitted = isset($_POST['woo_inv_to_rs_rounding_correction_product_id']) ? trim(sanitize_text_field($_POST['woo_inv_to_rs_rounding_correction_product_id'])) : '';
         update_option('woo_inv_to_rs_rounding_correction_product_id', $rounding_correction_product_id_submitted);
+
+        // Largest difference the rounding line may cover. Anything larger is a real
+        // invoice problem (e.g. a missing line) and is left for staff to fix.
+        $rounding_max_submitted = isset($_POST['woo_inv_to_rs_rounding_correction_max']) ? trim(sanitize_text_field($_POST['woo_inv_to_rs_rounding_correction_max'])) : '';
+        if ($rounding_max_submitted === '' || (is_numeric($rounding_max_submitted) && floatval($rounding_max_submitted) >= 0)) {
+            update_option('woo_inv_to_rs_rounding_correction_max', $rounding_max_submitted === '' ? '' : number_format(floatval($rounding_max_submitted), 2, '.', ''));
+        } else {
+            echo '<div class="error"><p>Rounding Correction Limit must be a dollar amount. Not saved.</p></div>';
+        }
+
+        // Alert email
+        $alert_email_submitted = isset($_POST['woo_inv_to_rs_alert_email']) ? trim(sanitize_text_field($_POST['woo_inv_to_rs_alert_email'])) : '';
+        $alert_emails = array_filter(array_map('trim', explode(',', $alert_email_submitted)));
+        $invalid_emails = array_filter($alert_emails, function ($e) { return !is_email($e); });
+        if (empty($invalid_emails)) {
+            update_option('woo_inv_to_rs_alert_email', implode(', ', $alert_emails));
+        } else {
+            echo '<div class="error"><p>Alert Email has an invalid address: ' . esc_html(implode(', ', $invalid_emails)) . '. Not saved.</p></div>';
+        }
         
         // Invoice Prefix (numbers only)
         if (isset($_POST['woo_inv_to_rs_invoice_prefix'])) {
@@ -351,6 +370,22 @@ class WIR_Admin_Settings {
                         <td>
                             <input type="text" id="woo_inv_to_rs_rounding_correction_product_id" name="woo_inv_to_rs_rounding_correction_product_id" value="<?php echo esc_attr($rounding_correction_product_id); ?>" class="regular-text" autocomplete="off">
                             <p class="description">Optional. Enter the RepairShopr Product ID to use for rounding corrections. If this field is not entered then no correction will be made. The RepairShopr item should NOT be marked as taxable.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="woo_inv_to_rs_rounding_correction_max">Rounding Correction Limit ($)</label></th>
+                        <td>
+                            <?php $rounding_max = get_option('woo_inv_to_rs_rounding_correction_max', ''); ?>
+                            <input type="text" id="woo_inv_to_rs_rounding_correction_max" name="woo_inv_to_rs_rounding_correction_max" value="<?php echo esc_attr($rounding_max); ?>" placeholder="<?php echo esc_attr(number_format(WIR_Invoice_Handler::DEFAULT_ROUNDING_MAX, 2)); ?>" class="small-text" autocomplete="off">
+                            <p class="description">Largest difference between the RepairShopr invoice total and the WooCommerce order total that the rounding line may cover (for example, RepairShopr calculating tax slightly differently). Blank uses $<?php echo esc_html(number_format(WIR_Invoice_Handler::DEFAULT_ROUNDING_MAX, 2)); ?>. A larger difference is not covered: the payment is held and an alert is emailed so the invoice can be fixed.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="woo_inv_to_rs_alert_email">Alert Email</label></th>
+                        <td>
+                            <?php $alert_email = get_option('woo_inv_to_rs_alert_email', ''); ?>
+                            <input type="text" id="woo_inv_to_rs_alert_email" name="woo_inv_to_rs_alert_email" value="<?php echo esc_attr($alert_email); ?>" placeholder="<?php echo esc_attr(get_option('admin_email', '')); ?>" class="regular-text" autocomplete="off">
+                            <p class="description">Where to email alerts when an automatic sync cannot finish (invoice total does not match, payment held or not applied). Separate several addresses with commas. Blank uses the site admin email.</p>
                         </td>
                     </tr>
                     <tr>

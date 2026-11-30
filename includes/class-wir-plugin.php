@@ -49,6 +49,7 @@ class WIR_Plugin {
         
         require_once $includes_path . 'class-wir-encryption.php';
         require_once $includes_path . 'class-wir-api-client.php';
+        require_once $includes_path . 'class-wir-notifier.php';
         require_once $includes_path . 'class-wir-customer-handler.php';
         require_once $includes_path . 'class-wir-invoice-handler.php';
         require_once $includes_path . 'class-wir-payment-handler.php';

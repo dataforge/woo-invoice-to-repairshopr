@@ -84,6 +84,7 @@ class WIR_WooCommerce_Integration {
         $customer_id = WIR_Customer_Handler::get_or_create_customer($order);
         if (!$customer_id) {
             error_log('woo_inv_to_rs: Failed to create/find customer in RepairShopr');
+            WIR_Notifier::alert($order, sprintf('Could not find or create the RepairShopr customer, so invoice %s was not created and the payment was not sent. Click Send Invoice, then Send Payment.', $invoice_number));
             return false;
         }
 
@@ -91,6 +92,7 @@ class WIR_WooCommerce_Integration {
         $invoice_created = WIR_Invoice_Handler::create_invoice($order, $customer_id);
         if (!$invoice_created) {
             error_log('woo_inv_to_rs: Failed to create invoice in RepairShopr');
+            WIR_Notifier::alert($order, sprintf('Creating RepairShopr invoice %s failed, so the payment was not sent. Click Send Invoice, then Send Payment.', $invoice_number));
             return false;
         }
 
@@ -113,7 +115,7 @@ class WIR_WooCommerce_Integration {
         error_log("woo_inv_to_rs: Auto-sync payment is enabled. Starting payment sync for order $order_id.");
         
         // Call the payment handler
-        $result = WIR_Payment_Handler::send_payment_to_repairshopr($order_id);
+        $result = WIR_Payment_Handler::send_payment_to_repairshopr($order_id, 'auto');
         
         if ($result['success']) {
             error_log("woo_inv_to_rs: Auto payment sync successful for order $order_id: " . $result['message']);
