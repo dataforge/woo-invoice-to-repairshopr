@@ -362,7 +362,7 @@ class WIR_Admin_Settings {
                         <th><label for="woo_inv_to_rs_coupon_product_id">Coupon Discount Product ID</label></th>
                         <td>
                             <input type="text" id="woo_inv_to_rs_coupon_product_id" name="woo_inv_to_rs_coupon_product_id" value="<?php echo esc_attr($coupon_product_id); ?>" class="regular-text" autocomplete="off">
-                            <p class="description">Optional. Enter the RepairShopr Product ID to use for WooCommerce coupon discounts. Each coupon will be exported as a non-taxable line item with a negative price. If this field is blank, coupon discounts stay folded into WooCommerce product line totals.</p>
+                            <p class="description">Optional. Enter the RepairShopr Product ID to use for WooCommerce coupon discounts. Each coupon will be exported as a line item with a negative price. On a taxed order it is marked taxable when WooCommerce took tax off for that coupon, so RepairShopr taxes the discounted amount; otherwise it is non-taxable. If this field is blank, coupon discounts stay folded into WooCommerce product line totals.</p>
                         </td>
                     </tr>
                     <tr>

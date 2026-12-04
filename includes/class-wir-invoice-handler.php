@@ -387,10 +387,12 @@ class WIR_Invoice_Handler {
         if ($send_coupon_lines) {
             foreach ($order->get_coupon_codes() as $coupon_code) {
                 $coupon_discount = 0;
+                $coupon_discount_tax = 0;
 
                 foreach ($order->get_items('coupon') as $coupon_item) {
                     if (strcasecmp($coupon_item->get_code(), $coupon_code) === 0) {
                         $coupon_discount += floatval($coupon_item->get_discount());
+                        $coupon_discount_tax += floatval($coupon_item->get_discount_tax());
                     }
                 }
 
@@ -409,7 +411,11 @@ class WIR_Invoice_Handler {
                     'cost' => 0,
                     'price' => $coupon_line_total,
                     'discount_percent' => 0,
-                    'taxable' => false,
+                    // The product lines go to RS at their pre-discount price and are
+                    // taxable on a taxed order. When WooCommerce took tax off for this
+                    // coupon, the coupon line must be taxable too, so RS taxes the
+                    // discounted amount like WooCommerce did.
+                    'taxable' => (get_option('woo_inv_to_rs_taxable', '1') === '1') && ($wc_total_tax > 0) && ($coupon_discount_tax > 0),
                     'upc_code' => '',
                     'tax_note' => '',
                     'wc_line_total' => $coupon_line_total,
